@@ -1,7 +1,11 @@
 import csv
+import ctypes
 import os
+import webbrowser
 from collections import Counter
 from datetime import datetime, timedelta
+from html.parser import HTMLParser
+from urllib.parse import quote, urljoin
 import tkinter as tk
 from tkinter import scrolledtext, messagebox
 
@@ -27,13 +31,17 @@ HIGHLIGHT_BG = "#b6d7ff"
 # ============================================================
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-os.chdir(SCRIPT_DIR)
 
 CSV_PATH = os.path.join(SCRIPT_DIR, CSV_FILE_NAME)
 
 # ============================================================
 # Data / domain logic
 # ============================================================
+
+def album_key(album: str) -> str:
+    """Ignore case and surrounding spaces when comparing albums."""
+    return album.strip().casefold()
+
 
 def count_album_occurrences(csv_file: str) -> Counter:
     counter = Counter()
@@ -42,30 +50,31 @@ def count_album_occurrences(csv_file: str) -> Counter:
             reader = csv.reader(file)
             for row in reader:
                 if len(row) >= 2:
-                    counter[row[1]] += 1
+                    counter[album_key(row[1])] += 1
     except FileNotFoundError:
         pass
     return counter
 
 
-def save_album_counts_to_csv(csv_file: str, album_counter: Counter, entries: list[str]) -> None:
+def parse_entries(lines: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Split lines into (username, album) pairs and invalid lines."""
+    entries, invalid = [], []
+    for line in lines:
+        if not line.strip():
+            continue
+        username, _, album = line.strip().partition(": ")
+        if username.strip() and album.strip():
+            entries.append((username.strip(), album.strip()))
+        else:
+            invalid.append(line)
+    return entries, invalid
+
+
+def save_cards_to_csv(csv_file: str, cards: list[dict]) -> None:
     with open(csv_file, "a", encoding="utf-8", newline="") as file:
         writer = csv.writer(file)
-        for line in reversed(entries):
-            try:
-                username, album = line.split(": ", 1)
-            except ValueError:
-                continue
-            writer.writerow([username, album, album_counter[album]])
-
-
-def process_new_entries(entries: list[str], album_counter: Counter) -> None:
-    for line in entries:
-        try:
-            _, album = line.split(": ", 1)
-        except ValueError:
-            continue
-        album_counter[album] += 1
+        for card in cards:
+            writer.writerow([card["username"], card["album"], card["count"]])
 
 
 def ordinal(n: int) -> str:
@@ -76,64 +85,136 @@ def ordinal(n: int) -> str:
     }
     if n in words:
         return words[n]
-    if 10 <= n % 100 <= 20:
-        return f"{n}th"
-    return f"{n}{ {1:'st', 2:'nd', 3:'rd'}.get(n % 10, 'th') }"
+    return day_with_suffix(n)
+
+
+def day_with_suffix(day: int) -> str:
+    suffix = "th" if 10 <= day % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix}"
 
 
 def build_date_string(day_offset: int) -> str:
-    today = datetime.now() - timedelta(days=day_offset)
-    day = today.day
-    suffix = "th" if 10 <= day % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
-    return today.strftime(DATE_FORMAT.format(day_with_ordinal=f"{day}{suffix}"))
+    date = datetime.now() - timedelta(days=day_offset)
+    return date.strftime(DATE_FORMAT.format(day_with_ordinal=day_with_suffix(date.day)))
 
 
-def process_input(entries: list[str], album_counter: Counter, day_offset: int) -> list[dict]:
-    process_new_entries(entries, album_counter)
+def build_card_text(username: str, count: int, day_offset: int) -> str:
+    return (
+        f"{username}\n\n"
+        f"{build_date_string(day_offset)}\n\n"
+        f"{ordinal(count)} time sponsored"
+    )
 
-    date_str = build_date_string(day_offset)
 
+def process_input(entries: list[tuple[str, str]], album_counter: Counter) -> list[dict]:
+    """Build cards oldest first (input is pasted newest first).
+
+    Updates album_counter, giving each entry its own running count.
+    """
     cards = []
-    for line in entries:
+    for username, album in reversed(entries):
+        key = album_key(album)
+        album_counter[key] += 1
+        cards.append({"username": username, "album": album, "count": album_counter[key]})
+    return cards
+
+
+# ============================================================
+# RYM links
+# ============================================================
+
+RYM_URL = "https://rateyourmusic.com/"
+
+
+def link_key(album: str) -> str:
+    return " ".join(album.split()).casefold()
+
+
+class SponsorLinkParser(HTMLParser):
+    """Map each 'username: album' line of copied HTML to its page URL."""
+
+    def __init__(self):
+        super().__init__()
+        self.links = {}
+        self.text = ""
+        self.url = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("br", "p", "div", "li", "tr"):
+            self.end_line()
+        elif tag == "a":
+            url = urljoin(RYM_URL, dict(attrs).get("href") or "")
+            # The last RYM link on a line is the page; skip user profiles.
+            if url.startswith(RYM_URL) and not url.startswith(RYM_URL + "~"):
+                self.url = url
+
+    def handle_endtag(self, tag):
+        if tag in ("p", "div", "li", "tr"):
+            self.end_line()
+
+    def handle_data(self, data):
+        self.text += data
+
+    def end_line(self):
+        _, separator, album = " ".join(self.text.split()).partition(": ")
+        if separator and self.url:
+            self.links[link_key(album)] = self.url
+        self.text = ""
+        self.url = None
+
+
+def extract_links(html: str) -> dict[str, str]:
+    html = html.partition("<!--StartFragment-->")[2] or html
+    html = html.partition("<!--EndFragment-->")[0]
+    parser = SponsorLinkParser()
+    parser.feed(html)
+    parser.close()
+    parser.end_line()
+    return parser.links
+
+
+def read_clipboard_html() -> str:
+    """Return the formatted (HTML) clipboard content on Windows, or ''."""
+    if os.name != "nt":
+        return ""
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    kernel32 = ctypes.WinDLL("kernel32")
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalSize.restype = ctypes.c_size_t
+
+    html_format = user32.RegisterClipboardFormatW("HTML Format")
+    if not user32.OpenClipboard(None):
+        return ""
+    try:
+        handle = user32.GetClipboardData(html_format)
+        if not handle:
+            return ""
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            return ""
         try:
-            username, album = line.split(": ", 1)
-        except ValueError:
-            continue
-
-        count = album_counter[album]
-
-        card_text = (
-            f"{username}\n\n"
-            f"{date_str}\n\n"
-            f"{ordinal(count)} time sponsored"
-        )
-
-        cards.append({
-            "album": album,
-            "username": username,
-            "count": count,
-            "text": card_text
-        })
-
-    return cards[::-1]
+            data = ctypes.string_at(pointer, kernel32.GlobalSize(handle))
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+    return data.split(b"\0")[0].decode("utf-8", errors="replace")
 
 
-def apply_day_offset(cards: list[dict], day_offset: int) -> list[dict]:
-    date_str = build_date_string(day_offset)
-    new_cards = []
-    for item in cards:
-        new_text = (
-            f"{item['username']}\n\n"
-            f"{date_str}\n\n"
-            f"{ordinal(item['count'])} time sponsored"
-        )
-        new_cards.append({
-            "album": item["album"],
-            "username": item["username"],
-            "count": item["count"],
-            "text": new_text
-        })
-    return new_cards
+page_links = {}
+
+
+def capture_links(event=None):
+    """Runs on paste; the normal text paste still happens afterwards."""
+    page_links.update(extract_links(read_clipboard_html()))
 
 # ============================================================
 # Clipboard helper
@@ -164,30 +245,33 @@ def show_processed_view(root, items, day_offset, album_counter):
     # cards underneath them can be scrolled.
     # ============================================================
 
-    btn_frame = tk.Frame(root)
+    for widget in btn_frame.winfo_children():
+        widget.destroy()
     btn_frame.place(relx=0.5, y=10, anchor="n")
 
-    def subtract_one_day():
-        new_offset = day_offset + 1
-        updated = apply_day_offset(items, new_offset)
-        show_processed_view(root, updated, new_offset, album_counter)
+    def change_offset(new_offset):
+        show_processed_view(root, items, new_offset, album_counter)
 
-    def add_one_day():
-        new_offset = day_offset - 1
-        updated = apply_day_offset(items, new_offset)
-        show_processed_view(root, updated, new_offset, album_counter)
+    def new_entries():
+        output_container.pack_forget()
+        btn_frame.place_forget()
+        text_area.delete("1.0", tk.END)
+        input_frame.pack(fill=tk.BOTH, expand=True)
 
-    minus_button = tk.Button(btn_frame, text="-1 Day", command=subtract_one_day)
-    minus_button.pack(side=tk.LEFT, padx=10)
-
-    plus_button = tk.Button(btn_frame, text="+1 Day", command=add_one_day)
-    plus_button.pack(side=tk.LEFT, padx=10)
+    for label, command in (
+        ("-1 Day", lambda: change_offset(day_offset + 1)),
+        ("+1 Day", lambda: change_offset(day_offset - 1)),
+        ("New entries", new_entries),
+    ):
+        tk.Button(btn_frame, text=label, command=command).pack(side=tk.LEFT, padx=10)
 
     # ============================================================
     # Layout math
     # ============================================================
 
-    usable_width = WINDOW_WIDTH - OUTER_PADDING
+    root.update_idletasks()
+    window_width = root.winfo_width()
+    usable_width = window_width - OUTER_PADDING
     base_width = usable_width / CARD_COLUMNS
     wrap_length = int(base_width - CARD_INNER_PADDING)
 
@@ -227,6 +311,8 @@ def show_processed_view(root, items, day_offset, album_counter):
         card = tk.Frame(output_frame, bd=1, relief=tk.SOLID, padx=10, pady=6)
         card.grid(row=row, column=col, sticky="nsew", padx=8, pady=8)
 
+        card_text = build_card_text(item["username"], item["count"], day_offset)
+
         album_label = tk.Label(
             card,
             text=item["album"],
@@ -239,16 +325,19 @@ def show_processed_view(root, items, day_offset, album_counter):
 
         text_label = tk.Label(
             card,
-            text=item["text"],
+            text=card_text,
             anchor="w",
             justify="left",
             wraplength=wrap_length
         )
         text_label.pack(anchor="w", fill=tk.X)
 
-        def on_click(event, t=item["text"], crd=card, lbls=(album_label, text_label)):
+        def on_click(event, t=card_text, crd=card, lbls=(album_label, text_label),
+                     url=page_links.get(link_key(item["album"]))):
             copy_to_clipboard(root, t)
             select_card(crd, list(lbls))
+            if url:
+                webbrowser.open(url + "#sponsor=" + quote(t, safe=""))
 
         for widget in (card, album_label, text_label):
             widget.bind("<Button-1>", on_click)
@@ -261,16 +350,31 @@ def show_processed_view(root, items, day_offset, album_counter):
 # ============================================================
 
 def on_submit(root, album_counter, day_offset):
-    raw_text = text_area.get("1.0", tk.END).strip()
-    if not raw_text:
+    lines = text_area.get("1.0", tk.END).splitlines()
+    entries, invalid = parse_entries(lines)
+
+    if invalid:
+        messagebox.showerror(
+            "Invalid lines",
+            "Nothing was saved. Use 'username: album' for:\n\n" + "\n".join(invalid[:15])
+        )
+        return
+    if not entries:
         messagebox.showerror("Error", "No entries provided")
         return
 
-    entries = raw_text.split("\n")
+    # Count on a copy, so a failed save leaves the real counts unchanged.
+    new_counter = album_counter.copy()
+    cards = process_input(entries, new_counter)
+    try:
+        save_cards_to_csv(CSV_PATH, cards)
+    except OSError as error:
+        messagebox.showerror("Could not save", f"Close the CSV file and try again.\n\n{error}")
+        return
+    album_counter.update(new_counter - album_counter)
 
-    items = process_input(entries, album_counter, day_offset)
-    save_album_counts_to_csv(CSV_PATH, album_counter, entries)
-    show_processed_view(root, items, day_offset, album_counter)
+    canvas.yview_moveto(0)
+    show_processed_view(root, cards, day_offset, album_counter)
 
 # ============================================================
 # Application bootstrap
@@ -289,6 +393,7 @@ input_frame = tk.Frame(root)
 input_frame.pack(fill=tk.BOTH, expand=True)
 
 output_container = tk.Frame(root)
+btn_frame = tk.Frame(root)
 
 canvas = tk.Canvas(output_container, highlightthickness=0)
 scrollbar = tk.Scrollbar(output_container, orient="vertical", command=canvas.yview)
@@ -303,6 +408,8 @@ input_label.pack(anchor="nw", padx=10, pady=(10, 0))
 text_area = scrolledtext.ScrolledText(input_frame, wrap=tk.WORD)
 text_area.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
+text_area.bind("<<Paste>>", capture_links)
+
 submit_button = tk.Button(
     input_frame,
     text="Submit",
@@ -311,8 +418,13 @@ submit_button = tk.Button(
 submit_button.pack(pady=10)
 
 def _on_mousewheel(event):
-    canvas.yview_scroll(int(-event.delta / 120), "units")
+    if not output_container.winfo_ismapped():
+        return
+    # Linux (Tk 8.6) sends buttons 4/5; Windows and macOS send a delta.
+    up = event.num == 4 or event.delta > 0
+    canvas.yview_scroll(-1 if up else 1, "units")
 
-canvas.bind_all("<MouseWheel>", _on_mousewheel)
+for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+    canvas.bind_all(sequence, _on_mousewheel)
 
 root.mainloop()
